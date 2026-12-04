@@ -17,8 +17,8 @@ from app.security.service import AuthenticationError, AuthorizationError, Securi
 
 ROLE = "polaris_chatgpt_readonly"
 SCOPE = Permission.PICKUP_READ.value
-MCP_PERMISSIONS = frozenset({Permission.PICKUP_READ, Permission.LOADED_TRAILER_READ, Permission.ANALYTICS_READ})
-SCOPES = sorted(p.value for p in MCP_PERMISSIONS)
+MCP_PERMISSIONS = frozenset({Permission.PICKUP_READ, Permission.LOADED_TRAILER_READ, Permission.ANALYTICS_READ, Permission.MOTIVE_FLEET_READ})
+SCOPES = sorted(p.value for p in MCP_PERMISSIONS if p is not Permission.MOTIVE_FLEET_READ)
 
 
 @dataclass(frozen=True)
@@ -30,16 +30,19 @@ class MCPSettings:
     identity_id: str
     organization_id: str
     public_jwks: str
+    motive_fleet_enabled: bool = False
 
     @classmethod
     def from_env(cls):
         values = {
             field: os.environ.get("POLARIS_CHATGPT_" + field.upper(), "").strip()
-            for field in cls.__dataclass_fields__
+            for field in cls.__dataclass_fields__ if field != "motive_fleet_enabled"
         }
         if not all(values.values()):
             raise ValueError("Incomplete Polaris ChatGPT MCP configuration")
-        return cls(**values)
+        return cls(**values, motive_fleet_enabled=os.environ.get(
+            "POLARIS_CHATGPT_MCP_MOTIVE_FLEET_ENABLED", "false"
+        ).lower() == "true")
 
     def __post_init__(self):
         for value in (self.resource_url, self.issuer):
@@ -71,8 +74,12 @@ class MCPSettings:
         return f"{url.scheme}://{url.netloc}/.well-known/oauth-protected-resource/mcp"
 
     @property
+    def scopes(self):
+        return sorted([*SCOPES, Permission.MOTIVE_FLEET_READ.value]) if self.motive_fleet_enabled else SCOPES
+
+    @property
     def challenge(self):
-        return f'Bearer resource_metadata="{self.metadata_url}", scope="{" ".join(SCOPES)}"'
+        return f'Bearer resource_metadata="{self.metadata_url}", scope="{" ".join(self.scopes)}"'
 
 
 @contextmanager
@@ -121,12 +128,12 @@ class MCPTokenProvider:
         except (jwt.PyJWTError, KeyError, ValueError, TypeError):
             raise AuthenticationError("AUTH_REQUIRED") from None
         if (claims["sub"] != self.config.subject or claims["client_id"] != self.config.client_id
-                or not isinstance(claims["scope"], str) or not set(SCOPES).intersection(claims["scope"].split())):
+                or not isinstance(claims["scope"], str) or not set(self.config.scopes).intersection(claims["scope"].split())):
             raise AuthorizationError("FORBIDDEN")
         # Only this configured external subject/client pair maps to the service
         # identity. Token claims and caller headers can never select a tenant.
         return AuthenticationResult(provider=self.name, subject=self.config.identity_id,
-                                    claims={"scopes": sorted(set(SCOPES).intersection(claims["scope"].split()))})
+                                    claims={"scopes": sorted(set(self.config.scopes).intersection(claims["scope"].split()))})
 
     def authenticate(self, authorization: str | None):
         if not authorization or not authorization.startswith("Bearer "):
