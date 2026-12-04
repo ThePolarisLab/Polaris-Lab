@@ -24,7 +24,7 @@ from app.security.models import Permission
 from app.security.service import AuthenticationError, AuthorizationError, SecurityService
 from app.chatgpt_mcp.loaded_trailers import LOADED_TOOL, LoadedTrailerInput, loaded_trailer_result
 from app.chatgpt_mcp.analytics import LANE_ANALYTICS_TOOL, LaneAnalyticsInput, lane_analytics_result
-from app.chatgpt_mcp.security import SCOPES
+from app.chatgpt_mcp.motive_fleet import FLEET_TOOL, FleetInput, FleetLimitError, fleet_result
 from app.services.loaded_trailer_intelligence import LoadedTrailerLimitError
 from app.services.geography import province_values
 from app.services.pickup_planning import PickupPlanLimitError, query_pickup_plan
@@ -158,28 +158,35 @@ def install_mcp(app, config=None):
         config = MCPSettings.from_env()
     provider = MCPTokenProvider(config)
 
+    operations = {
+        "get_pickups": (TOOL, PickupInput, pickup_result),
+        "get_loaded_trailers": (LOADED_TOOL, LoadedTrailerInput, loaded_trailer_result),
+        "get_lane_analytics": (LANE_ANALYTICS_TOOL, LaneAnalyticsInput, lane_analytics_result),
+    }
+    if config.motive_fleet_enabled:
+        operations[FLEET_TOOL.name] = (FLEET_TOOL, FleetInput, fleet_result)
+
     async def list_tools(ctx, params):
-        return ListToolsResult(tools=[TOOL, LOADED_TOOL, LANE_ANALYTICS_TOOL])
+        return ListToolsResult(tools=[operation[0] for operation in operations.values()])
 
     async def call_tool(ctx, params):
         principal = ctx.request.scope.get("polaris_principal") if ctx.request else None
         if principal is None:
             return error_result("AUTH_REQUIRED", config)
-        if params.name not in {"get_pickups", "get_loaded_trailers", "get_lane_analytics"}:
+        if params.name not in operations:
             return error_result("UNKNOWN_TOOL")
         try:
-            model = PickupInput if params.name == "get_pickups" else LoadedTrailerInput if params.name == "get_loaded_trailers" else LaneAnalyticsInput
+            _, model, handler = operations[params.name]
             arguments = model.model_validate(params.arguments or {})
         except ValidationError as exc:
             fields = {e["loc"][0] for e in exc.errors(include_input=False)}
             code = "INVALID_DATE" if "date" in fields else "INVALID_PROVINCE" if "province" in fields else "INVALID_INPUT"
             return error_result(code)
         try:
-            handler = pickup_result if params.name == "get_pickups" else loaded_trailer_result if params.name == "get_loaded_trailers" else lane_analytics_result
             return await run_in_threadpool(handler, arguments, principal)
         except AuthorizationError:
             return error_result("FORBIDDEN")
-        except (PickupPlanLimitError, LoadedTrailerLimitError):
+        except (PickupPlanLimitError, LoadedTrailerLimitError, FleetLimitError):
             return error_result("RESULT_LIMIT_EXCEEDED")
         except ValueError as exc:
             if str(exc) == "INVALID_DATE_RANGE":
@@ -207,7 +214,7 @@ def install_mcp(app, config=None):
 
     async def metadata(request):
         return JSONResponse({"resource": config.resource_url, "authorization_servers": [config.issuer],
-                             "scopes_supported": SCOPES, "bearer_methods_supported": ["header"]})
+                             "scopes_supported": config.scopes, "bearer_methods_supported": ["header"]})
     app.router.routes.append(Route("/.well-known/oauth-protected-resource/mcp", endpoint=metadata))
     previous_lifespan = app.router.lifespan_context
 

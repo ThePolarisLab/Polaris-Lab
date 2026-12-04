@@ -502,3 +502,23 @@ is performed by local tests or by this PR. Disabling the sync flag stops new
 observations; old evidence naturally expires. The MCP flag disables both tools. Destructive schema downgrade is intentionally
 blocked by the existing database gate; recover through the normal forward
 migration/backup process, not by dropping durable evidence.
+
+## Optional Motive fleet snapshot (not production-certified)
+
+`get_motive_fleet_snapshot` reads only aggregate vehicle counts and location
+coverage from the MOR tenant's saved Motive observations. It does not make
+provider calls, trigger ingestion, retrieve keys, or expose driver names, truck
+identifiers, coordinates, or city-level locations. An observation is called
+recent only if no more than 36 hours old. Missing, invalid, and older observations
+remain distinguishable from current coverage.
+
+The runtime flag `POLARIS_CHATGPT_MCP_MOTIVE_FLEET_ENABLED` defaults to false.
+With the flag off, the operation and its scope are not advertised or callable.
+To roll out after authorization, add only `operations.motive_fleet.read` to the
+existing dedicated Auth0 client/resource grant, enable the flag in staging first
+and reauthorize the ChatGPT app. Verify old tokens cannot call the tool, the new
+scope can call only its authorized operations, and tenant isolation holds. After
+production deployment and reauthorization, test a real tool call from ChatGPT.
+Rollback: disable the flag and revoke the added Auth0 scope. Do not change the
+Motive API key or scheduled sync. The MCP setup must discover the new tool before
+it can be used.

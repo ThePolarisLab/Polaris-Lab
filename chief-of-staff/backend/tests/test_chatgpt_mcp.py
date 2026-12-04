@@ -19,6 +19,8 @@ from app.chatgpt_mcp import security, server
 from app.chatgpt_mcp.analytics import LaneAnalyticsInput, LANE_ANALYTICS_TOOL
 from app.database.database import Base
 from app.identity.models import Identity, OrganizationMembership
+from app.models.motive import MotiveVehicleRecord
+from app.models.motive_location import MotiveLocationObservation
 from app.models.torqueai import TorqueAIDispatchStop, TorqueAIDispatchSyncState
 from app.organizations.models import Organization
 from app.security.models import Permission, ROLE_PERMISSIONS
@@ -35,7 +37,7 @@ def keys():
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch, keys):
+def setup(tmp_path, monkeypatch, keys, request):
     engine = create_engine(f"sqlite:///{tmp_path / 'mcp.db'}", connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False)
@@ -49,6 +51,7 @@ def setup(tmp_path, monkeypatch, keys):
         resource_url="https://polaris.example.test/mcp", issuer="https://auth.example.test",
         client_id="dedicated-client", subject="approved-owner-subject",
         identity_id=identity["id"], organization_id=org["id"], public_jwks=keys[1],
+        motive_fleet_enabled=getattr(request, "param", False),
     )
     app = FastAPI()
     server.install_mcp(app, config)
@@ -306,7 +309,7 @@ def test_no_provider_calls_writes_or_unnecessary_private_fields(setup, monkeypat
     for field in ("dispatcher_name", "total_charge", "address", "zip_code", "fingerprint", "credential", "access_token"):
         assert field not in response.text
     assert response.headers["cache-control"] == "no-store"
-    assert ROLE_PERMISSIONS[security.ROLE] == frozenset({Permission.PICKUP_READ, Permission.LOADED_TRAILER_READ, Permission.ANALYTICS_READ})
+    assert ROLE_PERMISSIONS[security.ROLE] == frozenset({Permission.PICKUP_READ, Permission.LOADED_TRAILER_READ, Permission.ANALYTICS_READ, Permission.MOTIVE_FLEET_READ})
 
 
 @pytest.mark.parametrize("sql", ["INSERT INTO identities (id) VALUES ('x')", "UPDATE identities SET status='disabled'", "DELETE FROM identities"])
@@ -437,3 +440,70 @@ def test_city_filter_is_bound_and_multiple_stops_preserved(setup):
     assert len(payload(rpc(setup))["loads"][0]["pickups"]) == 2
     result = payload(rpc(setup, arguments={"date": planning.TARGET_DATE, "province": "MB", "city": "' OR 1=1 --"}))
     assert result["summary"]["pickup_load_count"] == 0
+
+
+def test_motive_fleet_disabled_even_with_token_claim(setup):
+    scope = Permission.MOTIVE_FLEET_READ.value
+    headers = {"Authorization": "Bearer " + token(setup, scope=f"{security.SCOPE} {scope}")}
+    response = rpc(setup, name="get_motive_fleet_snapshot", arguments={}, headers=headers)
+    assert "UNKNOWN_TOOL" in response.text
+    assert scope not in setup["config"].scopes
+
+
+@pytest.mark.parametrize("setup", [True], indirect=True)
+def test_motive_fleet_separate_scope_minimized_result_and_tenant_isolation(setup, monkeypatch):
+    from app.chatgpt_mcp import motive_fleet
+
+    scope = Permission.MOTIVE_FLEET_READ.value
+    name = "get_motive_fleet_snapshot"
+    headers = {"Authorization": "Bearer " + token(setup, scope=scope)}
+    tools = rpc(setup, "tools/list", headers=headers).json()["result"]["tools"]
+    assert tools[-1]["name"] == name
+    assert tools[-1]["_meta"]["securitySchemes"] == [{"type": "oauth2", "scopes": [scope]}]
+    assert scope in setup["client"].get("/.well-known/oauth-protected-resource/mcp").json()["scopes_supported"]
+    assert "FORBIDDEN" in rpc(setup, name=name, arguments={}).text
+    assert "INVALID_INPUT" in rpc(setup, name=name, arguments={"organization_id": "fake"}, headers=headers).text
+
+    other, *_ = auth_helpers.seed_principal("owner")
+    now = datetime.now(timezone.utc)
+    with setup["factory"].begin() as session:
+        def add(org, n, status, observed=None, signal="observed"):
+            vehicle = MotiveVehicleRecord(
+                organization_id=org, organization_slug="unused", provider_vehicle_id=str(n),
+                unit_number="PRIVATE-TRUCK", vin="PRIVATE-VIN", status=status,
+            )
+            session.add(vehicle)
+            session.flush()
+            if observed is not None:
+                session.add(MotiveLocationObservation(
+                    organization_id=org, vehicle_id=vehicle.id, current_driver_name="PRIVATE-DRIVER",
+                    city="PRIVATE-CITY", collected_at=now, location_observed_at=observed,
+                    signal_status=signal,
+                ))
+            return vehicle.id
+        add(setup["org"], 1, "active", now)
+        add(setup["org"], 2, "In-Service", now - timedelta(days=3))
+        missing = add(setup["org"], 3, "active")
+        add(setup["org"], 4, "inactive", now)
+        add(setup["org"], 5, None)
+        add(setup["org"], 6, "active", now + timedelta(days=3))
+        add(other["id"], 1, "active", now)
+        session.add(MotiveLocationObservation(
+            organization_id=other["id"], vehicle_id=missing, collected_at=now,
+            location_observed_at=now, signal_status="observed",
+        ))
+
+    response = rpc(setup, name=name, arguments={}, headers=headers)
+    result = response.json()["result"]["structuredContent"]
+    assert "PRIVATE" not in response.text
+    assert result["vehicles_known"] == 6
+    assert result["vehicles_active"] == 4
+    assert result["vehicles_inactive"] == 1
+    assert result["vehicles_unknown_status"] == 1
+    assert result["active_with_recent_location"] == 1
+    assert result["active_with_older_location"] == 1
+    assert result["active_without_valid_location"] == 2
+    assert result["latest_active_location_observed_at"] == now.isoformat()
+
+    monkeypatch.setattr(motive_fleet, "MAX_FLEET_ROWS", 1)
+    assert "RESULT_LIMIT_EXCEEDED" in rpc(setup, name=name, arguments={}, headers=headers).text

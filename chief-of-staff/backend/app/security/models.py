@@ -15,6 +15,7 @@ class Permission(str, Enum):
     PICKUP_READ = "operations.pickups.read"
     LOADED_TRAILER_READ = "operations.loaded_trailers.read"
     ANALYTICS_READ = "operations.analytics.read"
+    MOTIVE_FLEET_READ = "operations.motive_fleet.read"
     CONNECTOR_WRITE = "connector.write"
     FINANCIAL_READ = "financial.read"
     FINANCIAL_WRITE = "financial.write"
@@ -49,7 +50,7 @@ WRITE_PERMISSIONS = frozenset(
 
 
 ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
-    "polaris_chatgpt_readonly": frozenset({Permission.PICKUP_READ, Permission.LOADED_TRAILER_READ, Permission.ANALYTICS_READ}),
+    "polaris_chatgpt_readonly": frozenset({Permission.PICKUP_READ, Permission.LOADED_TRAILER_READ, Permission.ANALYTICS_READ, Permission.MOTIVE_FLEET_READ}),
     "platform_admin": frozenset(Permission),
     "owner": READ_PERMISSIONS | WRITE_PERMISSIONS,
     "admin": READ_PERMISSIONS | WRITE_PERMISSIONS,
